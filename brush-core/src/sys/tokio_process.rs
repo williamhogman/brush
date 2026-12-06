@@ -51,6 +51,52 @@ pub(crate) fn spawn(command: LaunchRequest) -> std::io::Result<ChildProcess> {
     Ok(ChildProcess::from_future(exited).native_child(pid, pgid))
 }
 
+/// Starts a pre-authorized `std::process::Command` constructed by `ashen-sink`.
+pub fn spawn_precomposed_command(
+    mut cmd: std::process::Command,
+    mut open_files: OpenFiles,
+    process_group: ProcessGroup,
+    kill_on_drop: bool,
+) -> std::io::Result<ChildProcess> {
+    cmd.stdin(take_stdio(&mut open_files, OpenFiles::STDIN_FD)?);
+    cmd.stdout(take_stdio(&mut open_files, OpenFiles::STDOUT_FD)?);
+    cmd.stderr(take_stdio(&mut open_files, OpenFiles::STDERR_FD)?);
+
+    cmd.inject_fds(open_files.iter_fds().map(|(fd, file)| (fd, file.clone())))
+        .map_err(std::io::Error::other)?;
+
+    match process_group {
+        ProcessGroup::Inherit => {}
+        ProcessGroup::Join(pgid) => {
+            cmd.process_group(pgid);
+        }
+        ProcessGroup::New { take_foreground } => {
+            cmd.process_group(0);
+            if take_foreground {
+                cmd.take_foreground();
+            }
+        }
+        ProcessGroup::NewSession => cmd.lead_session(),
+    }
+
+    let mut command = tokio::process::Command::from(cmd);
+    command.kill_on_drop(kill_on_drop);
+    let child = command.spawn()?;
+
+    #[expect(clippy::cast_possible_wrap)]
+    let pid = child.id().map(|id| id as ProcessId);
+    let pgid = match process_group {
+        ProcessGroup::Inherit => None,
+        ProcessGroup::Join(pgid) => Some(pgid),
+        ProcessGroup::New { .. } | ProcessGroup::NewSession => pid,
+    };
+
+    let exited = child
+        .wait_with_output()
+        .map(|output| output.map(ExecutionResult::from));
+    Ok(ChildProcess::from_future(exited).native_child(pid, pgid))
+}
+
 /// Replaces the current process with a new one. Returns only if that fails, with
 /// the reason why.
 ///

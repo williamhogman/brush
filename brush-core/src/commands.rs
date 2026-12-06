@@ -419,6 +419,13 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         reason = "these unwrap calls should not panic"
     )]
     pub async fn execute(mut self) -> Result<ExecutionSpawnResult, error::Error> {
+        if self.shell.is_policy_aborted() {
+            return Err(error::Error::from(error::ErrorKind::PolicyAborted(
+                "shell already aborted by prior DenyAbort".to_owned(),
+            ))
+            .into_fatal());
+        }
+
         // First see if it's the name of a builtin.
         let builtin = self.shell.builtins().get(&self.command_name).cloned();
 
@@ -511,6 +518,31 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         args: Vec<CommandArg>,
     ) -> impl Future<Output = ExecutionSpawnResult> + use<SE> {
         let last_arg = Self::take_last_arg(&args);
+        // Authorize non-last pipeline builtins synchronously BEFORE spawning the
+        // blocking task so a `DenyAbort` latches before later pipeline stages launch.
+        if let Some(guard) = shell.execution_guard().cloned() {
+            let str_args: Vec<String> = args.iter().map(ToString::to_string).collect();
+            let defer_to_source_open =
+                matches!(command_name.as_str(), "source" | ".") && str_args.len() >= 2;
+            if !defer_to_source_open {
+                if let Err(err) = guard.authorize_builtin(
+                    shell.working_dir(),
+                    &command_name,
+                    &str_args,
+                    shell.depth() as u32,
+                    shell.nested_eval_depth() > 0,
+                ) {
+                    let stderr = params.try_stderr(&shell);
+                    let e = error::Error::from(err);
+                    let result = shell.end_subshell(Err(e), || stderr);
+                    shell.update_last_arg_variable(last_arg);
+                    return futures::future::Either::Left(std::future::ready(
+                        ExecutionSpawnResult::Completed(result),
+                    ));
+                }
+            }
+        }
+
         // Builtins may block (e.g., reading input), so keep them from holding up the
         // rest of the pipeline.
         let spawner = shell.task_spawner().clone();
@@ -519,9 +551,19 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
             // error ends the stage alone: it's reported on the stage's
             // standard error and becomes the stage's status.
             let stderr = params.try_stderr(&shell);
+            let is_nested_eval_builtin = matches!(
+                command_name.as_str(),
+                "eval" | "trap" | "fc" | "source" | "."
+            );
             let cmd_context = ExecutionContext::new(&mut shell, command_name, params);
 
+            if is_nested_eval_builtin {
+                cmd_context.shell.enter_nested_eval();
+            }
             let result = execute_builtin_command(&builtin, cmd_context, args).await;
+            if is_nested_eval_builtin {
+                shell.exit_nested_eval();
+            }
             let result = shell.end_subshell(result, || stderr);
 
             // Update $_ after command execution.
@@ -530,7 +572,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
             Ok(result)
         });
 
-        async move { ExecutionSpawnResult::StartedTask(task.await) }
+        futures::future::Either::Right(async move { ExecutionSpawnResult::StartedTask(task.await) })
     }
 
     async fn execute_via_builtin_in_parent_shell(
@@ -540,9 +582,40 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         let mut shell = self.shell;
         let last_arg = Self::take_last_arg(&self.args);
 
+        let is_nested_eval_builtin = matches!(
+            self.command_name.as_str(),
+            "eval" | "trap" | "fc" | "source" | "."
+        );
+        // Gate every builtin through ashen's reference monitor before execution.
+        // Note: `source`/`.` with a path argument is gated in `open_source_file`
+        // with the resolved `source_path`; gate 0-arg `source`/`.` and all other
+        // builtins right here.
+        if let Some(guard) = shell.execution_guard().cloned() {
+            let str_args: Vec<String> = self.args.iter().map(ToString::to_string).collect();
+            let defer_to_source_open =
+                matches!(self.command_name.as_str(), "source" | ".") && str_args.len() >= 2;
+            if !defer_to_source_open {
+                guard
+                    .authorize_builtin(
+                        shell.working_dir(),
+                        &self.command_name,
+                        &str_args,
+                        shell.depth() as u32,
+                        shell.nested_eval_depth() > 0,
+                    )
+                    .map_err(error::Error::from)?;
+            }
+        }
+
         let cmd_context = ExecutionContext::new(&mut shell, self.command_name, self.params);
 
+        if is_nested_eval_builtin {
+            cmd_context.shell.enter_nested_eval();
+        }
         let result = execute_builtin_command(&builtin, cmd_context, self.args).await;
+        if is_nested_eval_builtin {
+            shell.exit_nested_eval();
+        }
 
         // Update $_ after command execution.
         shell.update_last_arg_variable(last_arg);
@@ -738,6 +811,103 @@ pub(crate) fn execute_external_command(
         request.args.join(" ")
     );
 
+    if let Some(guard) = context.shell.execution_guard().cloned() {
+        // Under an active reference monitor, never spawn external children in the
+        // parent shell's own process group so `DenyAbort` can cleanly signal all
+        // active background and pipeline children without touching the host PGID.
+        if matches!(request.process_group, processes::ProcessGroup::Inherit) {
+            request.process_group = processes::ProcessGroup::New {
+                take_foreground: false,
+            };
+        }
+        let env_map: std::collections::BTreeMap<String, String> = request
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let plan = guard
+            .prepare_exec(
+                &request.working_dir,
+                &request.program,
+                &request.argv0,
+                &request.args,
+                &env_map,
+                context.shell.depth() as u32,
+                context.shell.nested_eval_depth() > 0,
+            )
+            .map_err(error::Error::from)?;
+        return match plan {
+            crate::guard::GuardExecPlan::External {
+                command: cmd,
+                trace_seq,
+            } => {
+                match crate::sys::process::spawn_precomposed_command(
+                    cmd,
+                    request.open_files,
+                    request.process_group,
+                    request.kill_on_drop,
+                ) {
+                    Ok(child) => {
+                        if let Some(pgid) = child.pgid() {
+                            guard.track_child_pgid(pgid);
+                        }
+                        let child = child.with_completion_hook(guard, trace_seq);
+                        Ok(ExecutionSpawnResult::StartedProcess(child))
+                    }
+                    Err(spawn_err) => {
+                        let exit_code = if spawn_err.kind() == std::io::ErrorKind::NotFound {
+                            127
+                        } else {
+                            126
+                        };
+                        guard.record_exec_completed(trace_seq, exit_code, 0, None);
+                        Err(spawn_error(context, spawn_err))
+                    }
+                }
+            }
+            crate::guard::GuardExecPlan::NestedShell {
+                trace_seq,
+                argv,
+                cwd,
+                env,
+            } => {
+                use std::io::{Read, Write};
+                let started = std::time::Instant::now();
+                let mut stdin_bytes = Vec::new();
+                if let Some(mut stdin_file) = context.try_fd(openfiles::OpenFiles::STDIN_FD) {
+                    if !stdin_file.is_terminal() {
+                        let _ = stdin_file.read_to_end(&mut stdin_bytes);
+                    }
+                }
+                match guard.run_nested_shell(&argv, &cwd, &env, stdin_bytes) {
+                    Ok((code, out, err_out)) => {
+                        let duration_us =
+                            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        guard.record_exec_completed(trace_seq, code, duration_us, None);
+                        if !out.is_empty() {
+                            let _ = context.stdout().write_all(&out);
+                        }
+                        if !err_out.is_empty() {
+                            let _ = context.stderr().write_all(&err_out);
+                        }
+                        Ok(ExecutionResult::new(code).into())
+                    }
+                    Err(err) => {
+                        let duration_us =
+                            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        let code = match err {
+                            crate::guard::GuardError::DenyAbort(_) => 125,
+                            crate::guard::GuardError::DenyCommand(_) => 126,
+                            crate::guard::GuardError::Io(_) => 1,
+                        };
+                        guard.record_exec_completed(trace_seq, code, duration_us, None);
+                        Err(error::Error::from(err))
+                    }
+                }
+            }
+        };
+    }
+
     match context.shell.process_launcher().spawn(request) {
         Ok(child) => Ok(ExecutionSpawnResult::StartedProcess(child)),
         Err(spawn_err) => {
@@ -799,7 +969,21 @@ pub(crate) async fn invoke_shell_function(
     // Apply any redirects specified at function definition-time.
     if let Some(redirects) = redirects {
         for redirect in &redirects.0 {
-            interp::setup_redirect(context.shell, &mut context.params, redirect).await?;
+            if let Err(e) =
+                interp::setup_redirect(context.shell, &mut context.params, redirect).await
+            {
+                match e.kind() {
+                    error::ErrorKind::PolicyAborted(_) => return Err(e),
+                    error::ErrorKind::PolicyDenied(_) => {
+                        let _ = std::io::Write::write_fmt(
+                            &mut context.params.stderr(context.shell),
+                            format_args!("error: {e}\n"),
+                        );
+                        return Ok(ExecutionResult::new(126).into());
+                    }
+                    _ => return Err(e),
+                }
+            }
         }
     }
 

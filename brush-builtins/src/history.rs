@@ -79,6 +79,32 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for HistoryCommand {
         let stdout = context.stdout();
         let stderr = context.stderr();
 
+        if self.append_session_to_file {
+            if let Some(file_path) = self.history_file_path(&config) {
+                context.shell.flush_history_to_path(
+                    file_path,
+                    true,                         /* append? */
+                    true,                         /* unsaved items only */
+                    config.time_format.is_some(), /* write timestamps? */
+                    &context.params,
+                )?;
+            }
+            return Ok(ExecutionResult::success());
+        }
+
+        if self.write_session_to_file {
+            if let Some(file_path) = self.history_file_path(&config) {
+                context.shell.flush_history_to_path(
+                    file_path,
+                    false,                        /* append? */
+                    false,                        /* unsaved items only? */
+                    config.time_format.is_some(), /* write timestamps? */
+                    &context.params,
+                )?;
+            }
+            return Ok(ExecutionResult::success());
+        }
+
         if let Some(history) = context.shell.history_mut() {
             self.execute_with_history(history, &config, stdout, stderr)
         } else {

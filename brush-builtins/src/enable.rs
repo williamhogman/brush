@@ -49,9 +49,26 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for EnableCommand {
         let mut result = ExecutionResult::success();
 
         if self.shared_object_path.is_some() {
+            if context.shell.execution_guard().is_some() {
+                return Err(
+                    brush_core::Error::from(brush_core::ErrorKind::PolicyAborted(
+                        "enable -f (dynamic loadable builtins) is permanently disabled in ashen"
+                            .to_owned(),
+                    ))
+                    .into_fatal(),
+                );
+            }
             return error::unimp("enable -f");
         }
         if self.remove_loaded_builtin {
+            if context.shell.execution_guard().is_some() {
+                return Err(
+                    brush_core::Error::from(brush_core::ErrorKind::PolicyAborted(
+                        "enable -d is permanently disabled in ashen".to_owned(),
+                    ))
+                    .into_fatal(),
+                );
+            }
             return error::unimp("enable -d");
         }
 

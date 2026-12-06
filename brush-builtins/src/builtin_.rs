@@ -22,7 +22,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for BuiltinCommand {
 
     async fn execute(
         self,
-        mut context: brush_core::ExecutionContext<'_, SE>,
+        context: brush_core::ExecutionContext<'_, SE>,
     ) -> Result<brush_core::ExecutionResult, Self::Error> {
         let args = self.args;
         if args.is_empty() {
@@ -38,8 +38,36 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for BuiltinCommand {
             .filter(|builtin| builtin.is_enabled())
             .cloned()
         {
-            context.command_name = builtin_name;
-            builtin.execute(context, args).await
+            let is_nested_eval_builtin = matches!(
+                builtin_name.as_str(),
+                "eval" | "trap" | "fc" | "source" | "."
+            );
+            if let Some(guard) = context.shell.execution_guard().cloned() {
+                let str_args: Vec<String> = args.iter().map(ToString::to_string).collect();
+                let defer_to_source_open =
+                    matches!(builtin_name.as_str(), "source" | ".") && str_args.len() >= 2;
+                if !defer_to_source_open {
+                    guard
+                        .authorize_builtin(
+                            context.shell.working_dir(),
+                            &builtin_name,
+                            &str_args,
+                            context.shell.depth() as u32,
+                            context.shell.nested_eval_depth() > 0,
+                        )
+                        .map_err(brush_core::Error::from)?;
+                }
+            }
+            let shell = context.shell;
+            let inner_ctx = brush_core::ExecutionContext::new(shell, builtin_name, context.params);
+            if is_nested_eval_builtin {
+                inner_ctx.shell.enter_nested_eval();
+            }
+            let res = builtin.execute(inner_ctx, args).await;
+            if is_nested_eval_builtin {
+                shell.exit_nested_eval();
+            }
+            res
         } else {
             Err(brush_core::ErrorKind::BuiltinNotFound(builtin_name).into())
         }

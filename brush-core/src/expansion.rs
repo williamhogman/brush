@@ -1253,8 +1253,19 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
             brush_parser::word::WordPiece::BackquotedCommandSubstitution(s)
             | brush_parser::word::WordPiece::CommandSubstitution(s) => {
                 let mut cmd_output = if !self.disable_command_substitutions {
-                    commands::invoke_command_in_subshell_and_get_output(self.shell, self.params, s)
-                        .await?
+                    let out = commands::invoke_command_in_subshell_and_get_output(
+                        self.shell,
+                        self.params,
+                        s,
+                    )
+                    .await?;
+                    if self.shell.is_policy_aborted() {
+                        return Err(crate::guard::GuardError::DenyAbort(
+                            "session aborted by policy in command substitution".to_owned(),
+                        )
+                        .into());
+                    }
+                    out
                 } else {
                     String::new()
                 };

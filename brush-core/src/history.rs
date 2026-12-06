@@ -213,8 +213,19 @@ impl History {
             file_options.write(true).truncate(true);
         }
 
-        let mut file =
-            std::io::BufWriter::new(file_options.create(true).open(history_file_path.as_ref())?);
+        let file = file_options.create(true).open(history_file_path.as_ref())?;
+        self.flush_to_writer(file, unsaved_items_only, write_timestamps)
+    }
+
+    /// Flushes history items into an already-opened writer (used when
+    /// `ExecutionGuard` gates history file opens through `ashen-sink`).
+    pub fn flush_to_writer(
+        &mut self,
+        writer: impl Write,
+        unsaved_items_only: bool,
+        write_timestamps: bool,
+    ) -> Result<(), error::Error> {
+        let mut file = std::io::BufWriter::new(writer);
 
         let mut written = Vec::new();
         for (index, item) in self.items.iter().enumerate() {

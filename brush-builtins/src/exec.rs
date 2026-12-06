@@ -74,7 +74,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for ExecCommand {
             return Ok(ExecutionExitCode::NotFound.into());
         };
 
-        let request = commands::compose_launch_request(
+        let mut request = commands::compose_launch_request(
             &context,
             &program,
             argv0.as_str(),
@@ -85,6 +85,112 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for ExecCommand {
                 commands::ProgramEnvironment::Exported
             },
         );
+
+        if let Some(guard) = context.shell.execution_guard().cloned() {
+            if matches!(
+                request.process_group,
+                brush_core::processes::ProcessGroup::Inherit
+            ) {
+                request.process_group = brush_core::processes::ProcessGroup::New {
+                    take_foreground: false,
+                };
+            }
+            let env_map: std::collections::BTreeMap<String, String> = request
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let plan = guard
+                .prepare_exec(
+                    &request.working_dir,
+                    &request.program,
+                    &request.argv0,
+                    &request.args,
+                    &env_map,
+                    context.shell.depth() as u32,
+                    context.shell.nested_eval_depth() > 0,
+                )
+                .map_err(brush_core::Error::from)?;
+            match plan {
+                brush_core::guard::GuardExecPlan::External {
+                    command: cmd,
+                    trace_seq,
+                } => {
+                    let child = match brush_core::sys::process::spawn_precomposed_command(
+                        cmd,
+                        request.open_files,
+                        request.process_group,
+                        request.kill_on_drop,
+                    ) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            let code = if err.kind() == std::io::ErrorKind::NotFound {
+                                127
+                            } else {
+                                126
+                            };
+                            guard.record_exec_completed(trace_seq, code, 0, None);
+                            return Err(ErrorKind::from(err).into());
+                        }
+                    };
+                    if let Some(pgid) = child.pgid() {
+                        guard.track_child_pgid(pgid);
+                    }
+                    let child = child.with_completion_hook(guard, trace_seq);
+                    let mut res: ExecutionResult =
+                        brush_core::ExecutionSpawnResult::StartedProcess(child)
+                            .wait()
+                            .await?
+                            .into();
+                    res.next_control_flow = brush_core::ExecutionControlFlow::ExitShell;
+                    return Ok(res);
+                }
+                brush_core::guard::GuardExecPlan::NestedShell {
+                    trace_seq,
+                    argv,
+                    cwd,
+                    env,
+                } => {
+                    use std::io::{Read, Write};
+                    let started = std::time::Instant::now();
+                    let mut stdin_bytes = Vec::new();
+                    if let Some(mut stdin_file) =
+                        context.try_fd(brush_core::openfiles::OpenFiles::STDIN_FD)
+                    {
+                        if !stdin_file.is_terminal() {
+                            let _ = stdin_file.read_to_end(&mut stdin_bytes);
+                        }
+                    }
+                    match guard.run_nested_shell(&argv, &cwd, &env, stdin_bytes) {
+                        Ok((code, out, err_out)) => {
+                            let duration_us =
+                                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                            guard.record_exec_completed(trace_seq, code, duration_us, None);
+                            if !out.is_empty() {
+                                let _ = context.stdout().write_all(&out);
+                            }
+                            if !err_out.is_empty() {
+                                let _ = context.stderr().write_all(&err_out);
+                            }
+                            let mut res = ExecutionResult::new(code);
+                            res.next_control_flow = brush_core::ExecutionControlFlow::ExitShell;
+                            return Ok(res);
+                        }
+                        Err(err) => {
+                            let duration_us =
+                                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                            let code = match err {
+                                brush_core::guard::GuardError::DenyAbort(_) => 125,
+                                brush_core::guard::GuardError::DenyCommand(_) => 126,
+                                brush_core::guard::GuardError::Io(_) => 1,
+                            };
+                            guard.record_exec_completed(trace_seq, code, duration_us, None);
+                            return Err(brush_core::Error::from(err));
+                        }
+                    }
+                }
+            }
+        }
 
         let exec_error = context.shell.process_launcher().exec(request);
 

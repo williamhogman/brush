@@ -330,6 +330,14 @@ pub enum ErrorKind {
     /// A glob pattern failed to match any files (failglob).
     #[error("no match: {0}")]
     NoMatch(String),
+
+    /// Command denied by ashen policy (exit 126).
+    #[error("ashen policy denied command: {0}")]
+    PolicyDenied(String),
+
+    /// Shell aborted by ashen policy (exit 125).
+    #[error("ashen policy aborted shell: {0}")]
+    PolicyAborted(String),
 }
 
 /// Trait implementable by built-in commands to represent errors.
@@ -377,6 +385,8 @@ impl From<&ErrorKind> for results::ExecutionExitCode {
             ErrorKind::FunctionNameShadowsSpecialBuiltin { .. } => Self::InvalidUsage,
             ErrorKind::IoError(io_err) => io_err.into(),
             ErrorKind::BuiltinError(inner, ..) => inner.as_exit_code(),
+            ErrorKind::PolicyDenied(..) => Self::CannotExecute,
+            ErrorKind::PolicyAborted(..) => Self::Custom(125),
             _ => Self::GeneralError,
         }
     }
@@ -406,6 +416,18 @@ where
         Self {
             kind: Box::new(convertible_to_kind.into()),
             fatal: false,
+        }
+    }
+}
+
+impl From<crate::guard::GuardError> for Error {
+    fn from(err: crate::guard::GuardError) -> Self {
+        match err {
+            crate::guard::GuardError::DenyCommand(msg) => Self::from(ErrorKind::PolicyDenied(msg)),
+            crate::guard::GuardError::DenyAbort(msg) => {
+                Self::from(ErrorKind::PolicyAborted(msg)).into_fatal()
+            }
+            crate::guard::GuardError::Io(io_err) => Self::from(ErrorKind::IoError(io_err)),
         }
     }
 }

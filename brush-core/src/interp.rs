@@ -11,7 +11,8 @@ use crate::env::{EnvironmentLookup, EnvironmentScope, valid_variable_name};
 use crate::extensions::TaskSpawner as _;
 use crate::openfiles::{OpenFile, OpenFiles};
 use crate::results::{
-    ExecutionExitCode, ExecutionResult, ExecutionSpawnResult, ExecutionWaitResult,
+    ExecutionControlFlow, ExecutionExitCode, ExecutionResult, ExecutionSpawnResult,
+    ExecutionWaitResult,
 };
 use crate::shell::Shell;
 use crate::variables::{
@@ -213,6 +214,12 @@ impl Execute for ast::Program {
         let mut result = ExecutionResult::success();
 
         for command in &self.complete_commands {
+            if shell.is_policy_aborted() {
+                let mut aborted_res = ExecutionResult::new(125);
+                aborted_res.next_control_flow = ExecutionControlFlow::ExitShell;
+                shell.set_last_exit_status(125);
+                return Ok(aborted_res);
+            }
             // Execute the command and handle any errors without immediately propagating them.
             // This allows interactive shells to continue executing subsequent commands even after
             // errors.
@@ -248,6 +255,11 @@ impl Execute for ast::CompoundList {
         let mut result = ExecutionResult::success();
 
         for ast::CompoundListItem(ao_list, sep) in &self.0 {
+            if shell.is_policy_aborted() {
+                let mut aborted_res = ExecutionResult::new(125);
+                aborted_res.next_control_flow = ExecutionControlFlow::ExitShell;
+                return Ok(aborted_res);
+            }
             let run_async = matches!(sep, ast::SeparatorOperator::Async);
 
             if run_async {
@@ -344,6 +356,11 @@ impl Execute for ast::AndOrList {
         let mut result = self.first.execute(shell, &first_params).await?;
 
         for (index, next_ao) in self.additional.iter().enumerate() {
+            if shell.is_policy_aborted() {
+                let mut aborted_res = ExecutionResult::new(125);
+                aborted_res.next_control_flow = ExecutionControlFlow::ExitShell;
+                return Ok(aborted_res);
+            }
             // Check for non-normal control flow.
             if !result.is_normal_flow() {
                 break;
@@ -411,6 +428,14 @@ impl Execute for ast::Pipeline {
         let mut result =
             wait_for_pipeline_processes_and_update_status(self, spawn_results, shell, &params)
                 .await?;
+
+        if shell.is_policy_aborted() {
+            shell.set_last_exit_status(125);
+            return Err(crate::guard::GuardError::DenyAbort(
+                "session aborted by policy".to_owned(),
+            )
+            .into());
+        }
 
         // Invert the exit code if requested.
         if self.bang {
@@ -508,6 +533,12 @@ async fn spawn_pipeline_processes(
     }
 
     for (current_pipeline_index, command) in pipeline.seq.iter().enumerate() {
+        if shell.is_policy_aborted() {
+            return Err(crate::guard::GuardError::DenyAbort(
+                "session aborted by policy".to_owned(),
+            )
+            .into());
+        }
         //
         // We run a command directly in the current shell if either of the following is true:
         //     * There's only one command in the pipeline.
@@ -569,6 +600,9 @@ async fn spawn_pipeline_processes(
                 shell.end_subshell(Ok(result), || stage_stderr).into()
             }
             Ok(spawn_result) => spawn_result,
+            Err(error) if matches!(error.kind(), error::ErrorKind::PolicyAborted(_)) => {
+                return Err(error);
+            }
             Err(error) if !run_in_current_shell => {
                 shell.end_subshell(Err(error), || stage_stderr).into()
             }
@@ -682,7 +716,18 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
                 // Set up any additional redirects.
                 if let Some(redirects) = redirects {
                     for redirect in &redirects.0 {
-                        setup_redirect(&mut pipeline_context.shell, &mut params, redirect).await?;
+                        if let Err(e) =
+                            setup_redirect(&mut pipeline_context.shell, &mut params, redirect).await
+                        {
+                            match e.kind() {
+                                error::ErrorKind::PolicyAborted(_) => return Err(e),
+                                error::ErrorKind::PolicyDenied(_) => {
+                                    writeln!(params.stderr(&pipeline_context.shell), "error: {e}")?;
+                                    return Ok(ExecutionResult::new(126).into());
+                                }
+                                _ => return Err(e),
+                            }
+                        }
                     }
                 }
 
@@ -728,8 +773,21 @@ impl Execute for ast::CompoundCommand {
                 let mut subshell = shell.clone();
 
                 // Handle errors within the subshell context to prevent fatal errors
-                // from propagating to the parent shell.
+                // from propagating to the parent shell — EXCEPT PolicyAborted, which
+                // must terminate the entire shell invocation immediately (PR-04).
                 let result = list.execute(&mut subshell, params).await;
+                if shell.is_policy_aborted()
+                    || matches!(
+                        &result,
+                        Err(e) if matches!(e.kind(), error::ErrorKind::PolicyAborted(_))
+                    )
+                {
+                    shell.set_last_exit_status(125);
+                    return Err(crate::guard::GuardError::DenyAbort(
+                        "session aborted by policy in subshell".to_owned(),
+                    )
+                    .into());
+                }
                 Ok(shell.end_subshell(result, || Some(params.stderr(shell))))
             }
             Self::ForClause(f) => f.execute(shell, params).await,
@@ -783,9 +841,18 @@ impl Execute for ast::CoprocessCommand {
         let (stdout_reader, stdout_writer) = sys::pipes::pipe()?;
 
         // Allocate new fds in the (parent) shell for the read end of the coprocess's stdout
-        // and the write end of the coprocess's stdin.
-        let stdout_fd = shell.open_files_mut().add(stdout_reader.into())?;
-        let stdin_fd = shell.open_files_mut().add(stdin_writer.into())?;
+        // and the write end of the coprocess's stdin, skipping any reserved control FDs.
+        let guard_opt = shell.execution_guard().cloned();
+        let stdout_fd = shell
+            .open_files_mut()
+            .add_skipping(stdout_reader.into(), |fd| {
+                guard_opt.as_ref().is_some_and(|g| g.is_reserved_fd(fd))
+            })?;
+        let stdin_fd = shell
+            .open_files_mut()
+            .add_skipping(stdin_writer.into(), |fd| {
+                guard_opt.as_ref().is_some_and(|g| g.is_reserved_fd(fd))
+            })?;
 
         // Crete a subshell that the coprocess will own and run in.
         let mut child_shell = shell.clone();
@@ -886,6 +953,11 @@ impl Execute for ast::ForClauseCommand {
             )?;
 
             result = self.body.list.execute(shell, params).await?;
+            if shell.is_policy_aborted() {
+                let mut aborted = ExecutionResult::new(125);
+                aborted.next_control_flow = ExecutionControlFlow::ExitShell;
+                return Ok(aborted);
+            }
             if result.is_return_or_exit() {
                 break;
             }
@@ -1045,6 +1117,11 @@ impl Execute for (WhileOrUntil, &ast::WhileOrUntilClauseCommand) {
         condition_params.suppress_errexit = true;
 
         loop {
+            if shell.is_policy_aborted() {
+                let mut aborted = ExecutionResult::new(125);
+                aborted.next_control_flow = ExecutionControlFlow::ExitShell;
+                return Ok(aborted);
+            }
             let condition_result = test_condition.execute(shell, &condition_params).await?;
 
             // Update status for condition
@@ -1115,6 +1192,11 @@ impl Execute for ast::ArithmeticForClauseCommand {
         }
 
         loop {
+            if shell.is_policy_aborted() {
+                let mut aborted = ExecutionResult::new(125);
+                aborted.next_control_flow = ExecutionControlFlow::ExitShell;
+                return Ok(aborted);
+            }
             if let Some(condition) = &self.condition {
                 // An empty condition (e.g., `for (( ; ; ))`) means "always true".
                 if !condition.value.is_empty() && condition.eval(shell, params, true).await? == 0 {
@@ -1123,6 +1205,11 @@ impl Execute for ast::ArithmeticForClauseCommand {
             }
 
             result = self.body.list.execute(shell, params).await?;
+            if shell.is_policy_aborted() {
+                let mut aborted = ExecutionResult::new(125);
+                aborted.next_control_flow = ExecutionControlFlow::ExitShell;
+                return Ok(aborted);
+            }
             if result.is_return_or_exit() {
                 break;
             }
@@ -1214,8 +1301,17 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
                 CommandPrefixOrSuffixItem::IoRedirect(redirect) => {
                     if let Err(e) = setup_redirect(&mut context.shell, &mut params, redirect).await
                     {
-                        writeln!(params.stderr(&context.shell), "error: {e}")?;
-                        return Ok(ExecutionResult::general_error().into());
+                        match e.kind() {
+                            error::ErrorKind::PolicyAborted(_) => return Err(e),
+                            error::ErrorKind::PolicyDenied(_) => {
+                                writeln!(params.stderr(&context.shell), "error: {e}")?;
+                                return Ok(ExecutionResult::new(126).into());
+                            }
+                            _ => {
+                                writeln!(params.stderr(&context.shell), "error: {e}")?;
+                                return Ok(ExecutionResult::general_error().into());
+                            }
+                        }
                     }
                 }
                 CommandPrefixOrSuffixItem::ProcessSubstitution(kind, subshell_command) => {
@@ -1835,14 +1931,48 @@ pub(crate) async fn setup_redirect(
 
                     let fd_num = specified_fd_num.unwrap_or(default_fd_if_unspecified);
 
-                    let opened_file = shell
-                        .open_file(&options, &expanded_file_path, params)
-                        .map_err(|err| {
-                            error::ErrorKind::RedirectionFailure(
-                                expanded_file_path.to_string_lossy().to_string(),
-                                err.to_string(),
-                            )
-                        })?;
+                    let guard_mode = match kind {
+                        ast::IoFileRedirectKind::Read | ast::IoFileRedirectKind::DuplicateInput => {
+                            crate::guard::GuardRedirectMode::Read
+                        }
+                        ast::IoFileRedirectKind::Write
+                        | ast::IoFileRedirectKind::DuplicateOutput => {
+                            if shell
+                                .options()
+                                .disallow_overwriting_regular_files_via_output_redirection
+                            {
+                                crate::guard::GuardRedirectMode::WriteClobber
+                            } else {
+                                crate::guard::GuardRedirectMode::WriteTruncate
+                            }
+                        }
+                        ast::IoFileRedirectKind::Append => {
+                            crate::guard::GuardRedirectMode::WriteAppend
+                        }
+                        ast::IoFileRedirectKind::ReadAndWrite => {
+                            crate::guard::GuardRedirectMode::ReadWrite
+                        }
+                        ast::IoFileRedirectKind::Clobber => {
+                            crate::guard::GuardRedirectMode::WriteTruncate
+                        }
+                    };
+
+                    if let Some(guard) = shell.execution_guard()
+                        && guard.is_reserved_fd(fd_num)
+                    {
+                        return Err(error::ErrorKind::PolicyDenied(format!(
+                            "redirection targeting reserved control fd {fd_num} is forbidden"
+                        ))
+                        .into());
+                    }
+
+                    let opened_file = shell.open_redirect_file(
+                        &options,
+                        &expanded_file_path,
+                        guard_mode,
+                        fd_num,
+                        params,
+                    )?;
 
                     params.open_files.set_fd(fd_num, opened_file);
                 }
@@ -1857,6 +1987,15 @@ pub(crate) async fn setup_redirect(
                     };
 
                     let fd_num = specified_fd_num.unwrap_or(default_fd_if_unspecified);
+
+                    if let Some(guard) = shell.execution_guard()
+                        && (guard.is_reserved_fd(*fd) || guard.is_reserved_fd(fd_num))
+                    {
+                        return Err(error::ErrorKind::PolicyDenied(format!(
+                            "fd redirection involving reserved control fd is forbidden"
+                        ))
+                        .into());
+                    }
 
                     if let Some(target_file) = params.try_fd(shell, *fd) {
                         params.open_files.set_fd(fd_num, target_file);
@@ -1892,12 +2031,31 @@ pub(crate) async fn setup_redirect(
                         false
                     };
 
+                    if let Some(guard) = shell.execution_guard()
+                        && guard.is_reserved_fd(fd_num)
+                    {
+                        return Err(error::ErrorKind::PolicyDenied(
+                            "redirection targeting reserved control fd is forbidden".to_owned(),
+                        )
+                        .into());
+                    }
+
                     if expanded.is_empty() {
                         // Nothing to do
                     } else if expanded.chars().all(|c: char| c.is_ascii_digit()) {
                         let source_fd_num = expanded
                             .parse::<ShellFd>()
                             .map_err(|_| error::ErrorKind::InvalidRedirection)?;
+
+                        if let Some(guard) = shell.execution_guard()
+                            && (guard.is_reserved_fd(source_fd_num) || guard.is_reserved_fd(fd_num))
+                        {
+                            return Err(error::ErrorKind::PolicyDenied(
+                                "fd duplication involving reserved control fd is forbidden"
+                                    .to_owned(),
+                            )
+                            .into());
+                        }
 
                         // Reference the same open file as the source fd (shared handle; no OS-level duplication).
                         let Some(target_file) = params.try_fd(shell, source_fd_num) else {
@@ -1941,6 +2099,16 @@ pub(crate) async fn setup_redirect(
                             let fd_num = specified_fd_num
                                 .unwrap_or_else(|| get_default_fd_for_redirect_kind(kind));
 
+                            if let Some(guard) = shell.execution_guard()
+                                && guard.is_reserved_fd(fd_num)
+                            {
+                                return Err(error::ErrorKind::PolicyDenied(
+                                    "process substitution targeting reserved control fd is forbidden"
+                                        .to_owned(),
+                                )
+                                .into());
+                            }
+
                             params.open_files.set_fd(fd_num, target_file);
                         }
                         _ => return error::unimp("invalid process substitution"),
@@ -1952,6 +2120,14 @@ pub(crate) async fn setup_redirect(
         ast::IoRedirect::HereDocument(fd_num, io_here) => {
             // If not specified, default to stdin (fd 0).
             let fd_num = fd_num.unwrap_or(0);
+            if let Some(guard) = shell.execution_guard()
+                && guard.is_reserved_fd(fd_num)
+            {
+                return Err(error::ErrorKind::PolicyDenied(
+                    "heredoc targeting reserved control fd is forbidden".to_owned(),
+                )
+                .into());
+            }
 
             // Expand if required.
             let io_here_doc = if io_here.requires_expansion {
@@ -1968,6 +2144,14 @@ pub(crate) async fn setup_redirect(
         ast::IoRedirect::HereString(fd_num, word) => {
             // If not specified, default to stdin (fd 0).
             let fd_num = fd_num.unwrap_or(0);
+            if let Some(guard) = shell.execution_guard()
+                && guard.is_reserved_fd(fd_num)
+            {
+                return Err(error::ErrorKind::PolicyDenied(
+                    "here-string targeting reserved control fd is forbidden".to_owned(),
+                )
+                .into());
+            }
 
             let mut expanded_word = expansion::basic_expand_word(shell, params, word).await?;
             expanded_word.push('\n');
@@ -2004,14 +2188,25 @@ fn setup_redirect_output_and_error_to(
         .truncate(!append)
         .append(append);
 
-    let stdout_file = shell
-        .open_file(&file_options, &abs_file_path, params)
-        .map_err(|err| {
-            error::ErrorKind::RedirectionFailure(
-                abs_file_path.to_string_lossy().to_string(),
-                err.to_string(),
-            )
-        })?;
+    let guard_mode = if append {
+        crate::guard::GuardRedirectMode::WriteAppend
+    } else if shell
+        .options()
+        .disallow_overwriting_regular_files_via_output_redirection
+    {
+        file_options.truncate(false).create_new(true);
+        crate::guard::GuardRedirectMode::WriteClobber
+    } else {
+        crate::guard::GuardRedirectMode::WriteTruncate
+    };
+
+    let stdout_file = shell.open_redirect_file(
+        &file_options,
+        &abs_file_path,
+        guard_mode,
+        OpenFiles::STDOUT_FD,
+        params,
+    )?;
 
     let stderr_file = stdout_file.clone();
 
@@ -2039,6 +2234,20 @@ fn setup_process_substitution(
     kind: &ast::ProcessSubstitutionKind,
     subshell_cmd: &ast::SubshellCommand,
 ) -> Result<(ShellFd, OpenFile), error::Error> {
+    if let Some(guard) = shell.execution_guard() {
+        let is_read = matches!(kind, ast::ProcessSubstitutionKind::Read);
+        let preview = subshell_cmd.to_string();
+        guard
+            .authorize_process_subst(
+                shell.working_dir(),
+                is_read,
+                &preview,
+                shell.depth() as u32,
+                shell.nested_eval_depth() > 0,
+            )
+            .map_err(error::Error::from)?;
+    }
+
     // TODO(execute): Don't execute synchronously!
     // Execute in a subshell.
     let mut subshell = shell.clone();
@@ -2074,9 +2283,13 @@ fn setup_process_substitution(
     });
 
     // Starting at 63 (a.k.a. 64-1)--and decrementing--look for an
-    // available fd.
+    // available fd (skipping any reserved control FDs).
     let mut candidate_fd_num = 63;
-    while params.open_files.contains_fd(candidate_fd_num) {
+    while params.open_files.contains_fd(candidate_fd_num)
+        || shell
+            .execution_guard()
+            .is_some_and(|g| g.is_reserved_fd(candidate_fd_num))
+    {
         candidate_fd_num -= 1;
         if candidate_fd_num == 0 {
             return error::unimp("no available file descriptors");

@@ -419,9 +419,17 @@ impl OpenFiles {
     ///
     /// * `file`: The open file to add.
     pub fn add(&mut self, file: OpenFile) -> Result<ShellFd, error::Error> {
+        self.add_skipping(file, |_| false)
+    }
+
+    /// Adds a new open file, skipping any FD for which `skip(fd)` returns true.
+    pub fn add_skipping<F>(&mut self, file: OpenFile, skip: F) -> Result<ShellFd, error::Error>
+    where
+        F: Fn(ShellFd) -> bool,
+    {
         // Start searching for free file descriptors after the standard ones.
         let mut fd = Self::FIRST_NON_STDIO_FD;
-        while self.files.contains_key(&fd) {
+        while self.files.contains_key(&fd) || skip(fd) {
             if fd >= Self::MAX_FD {
                 return Err(error::ErrorKind::TooManyOpenFiles.into());
             }

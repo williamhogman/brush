@@ -281,6 +281,8 @@ impl<SE: extensions::ShellExtensions> Default for Shell<SE> {
             parser_impl: crate::parser::ParserImpl::default(),
             key_bindings: None,
             history: None,
+            execution_guard: None,
+            nested_eval_depth: 0,
         }
     }
 }

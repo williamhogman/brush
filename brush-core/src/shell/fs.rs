@@ -166,8 +166,22 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     /// * `candidate_name` - The name of the command to resolve.
     pub fn resolve_command_in_path<S: AsRef<str>>(&self, candidate_name: S) -> Option<PathBuf> {
         let path_var = self.env.get_str("PATH", self).unwrap_or_default();
-        let paths = crate::sys::fs::split_paths(path_var.as_ref());
-        pathsearch::resolve_command(paths, candidate_name.as_ref())
+        let cwd = self.working_dir();
+        let resolved_paths: Vec<PathBuf> = crate::sys::fs::split_paths(path_var.as_ref())
+            .map(|p| {
+                if p.as_os_str().is_empty() {
+                    cwd.to_path_buf()
+                } else if p.is_relative() {
+                    cwd.join(p)
+                } else {
+                    p
+                }
+            })
+            .collect();
+        pathsearch::resolve_command(
+            resolved_paths.iter().map(PathBuf::as_path),
+            candidate_name.as_ref(),
+        )
     }
 
     /// Like [`Self::resolve_command_in_path`], but consults the shell's hash-based path cache
@@ -240,6 +254,26 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         path: impl AsRef<Path>,
         params: &ExecutionParameters,
     ) -> Result<openfiles::OpenFile, std::io::Error> {
+        if let Some(guard) = self.execution_guard() {
+            let file = guard
+                .open_redirect(
+                    self.working_dir(),
+                    path.as_ref(),
+                    crate::guard::GuardRedirectMode::Read,
+                    0,
+                    self.depth() as u32,
+                    self.nested_eval_depth() > 0,
+                )
+                .map_err(|err| match err {
+                    crate::guard::GuardError::Io(io_err) => io_err,
+                    crate::guard::GuardError::DenyCommand(msg)
+                    | crate::guard::GuardError::DenyAbort(msg) => {
+                        std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg)
+                    }
+                })?;
+            return Ok(file.into());
+        }
+
         // Give platform-specific code a chance to handle special files
         // (e.g. /dev/null on Windows, which needs to open NUL instead).
         // This is checked before absolute_path so that paths like /dev/null
@@ -260,6 +294,113 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         }
 
         Ok(options.open(path_to_open)?.into())
+    }
+
+    /// Opens a redirection target through the ashen execution guard when active.
+    pub(crate) fn open_redirect_file(
+        &self,
+        options: &std::fs::OpenOptions,
+        path: impl AsRef<Path>,
+        mode: crate::guard::GuardRedirectMode,
+        fd: ShellFd,
+        params: &ExecutionParameters,
+    ) -> Result<openfiles::OpenFile, error::Error> {
+        if let Some(guard) = self.execution_guard() {
+            let path_ref = path.as_ref();
+            let abs = self.absolute_path(path_ref);
+            // Map shell-virtual /dev/stdin, /dev/stdout, /dev/stderr and non-reserved
+            // shell FDs (like process substitution pipes at fd 63) ONLY AFTER
+            // authorizing the Redirect action through the reference monitor (PR-01).
+            if let Some(fd_num) = shell_fd_path_to_fd(&abs) {
+                if guard.is_reserved_fd(fd_num) {
+                    return Err(error::ErrorKind::PolicyDenied(format!(
+                        "access to reserved control fd {fd_num} is forbidden"
+                    ))
+                    .into());
+                }
+                if let Some(open_file) = params.try_fd(self, fd_num) {
+                    let rewritten = guard
+                        .authorize_virtual_redirect(
+                            self.working_dir(),
+                            &abs,
+                            mode,
+                            fd,
+                            self.depth() as u32,
+                            self.nested_eval_depth() > 0,
+                        )
+                        .map_err(error::Error::from)?;
+                    if let Some(file) = rewritten {
+                        return Ok(file.into());
+                    }
+                    return Ok(open_file);
+                }
+            }
+            let file = guard
+                .open_redirect(
+                    self.working_dir(),
+                    path_ref,
+                    mode,
+                    fd,
+                    self.depth() as u32,
+                    self.nested_eval_depth() > 0,
+                )
+                .map_err(error::Error::from)?;
+            return Ok(file.into());
+        }
+
+        self.open_file(options, path.as_ref(), params)
+            .map_err(|err| {
+                error::ErrorKind::RedirectionFailure(
+                    path.as_ref().to_string_lossy().to_string(),
+                    err.to_string(),
+                )
+                .into()
+            })
+    }
+
+    /// Opens a `source`/`.` script file through the ashen execution guard when active.
+    pub(crate) fn open_source_file(
+        &self,
+        path: impl AsRef<Path>,
+        params: &ExecutionParameters,
+    ) -> Result<openfiles::OpenFile, error::Error> {
+        if let Some(guard) = self.execution_guard() {
+            let path_ref = path.as_ref();
+            let abs = self.absolute_path(path_ref);
+            if let Some(fd_num) = shell_fd_path_to_fd(&abs) {
+                if guard.is_reserved_fd(fd_num) {
+                    return Err(error::ErrorKind::PolicyDenied(format!(
+                        "access to reserved control fd {fd_num} is forbidden"
+                    ))
+                    .into());
+                }
+                if let Some(open_file) = params.try_fd(self, fd_num) {
+                    guard
+                        .authorize_virtual_source(
+                            self.working_dir(),
+                            &abs,
+                            self.depth() as u32,
+                            self.nested_eval_depth() > 0,
+                        )
+                        .map_err(error::Error::from)?;
+                    return Ok(open_file);
+                }
+            }
+            let file = guard
+                .open_source_file(
+                    self.working_dir(),
+                    path_ref,
+                    self.depth() as u32,
+                    self.nested_eval_depth() > 0,
+                )
+                .map_err(error::Error::from)?;
+            return Ok(file.into());
+        }
+
+        let mut options = std::fs::File::options();
+        options.read(true);
+        self.open_file(&options, path.as_ref(), params)
+            .map_err(|e| error::ErrorKind::FailedSourcingFile(path.as_ref().to_owned(), e).into())
     }
 
     /// Replaces the shell's currently configured open files with the given set.

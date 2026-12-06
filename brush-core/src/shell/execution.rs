@@ -118,12 +118,7 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         let path = path.as_ref();
         tracing::debug!("sourcing: {}", path.display());
 
-        let mut options = std::fs::File::options();
-        options.read(true);
-
-        let opened_file: openfiles::OpenFile = self
-            .open_file(&options, path, params)
-            .map_err(|e| error::ErrorKind::FailedSourcingFile(path.to_owned(), e))?;
+        let opened_file: openfiles::OpenFile = self.open_source_file(path, params)?;
 
         if opened_file.is_dir() {
             return Err(error::ErrorKind::FailedSourcingFile(
@@ -136,8 +131,12 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         let source_info = crate::SourceInfo::from(path.to_owned());
         let parse_result = self.parse(opened_file);
 
-        self.run_in_script_frame(call_type, &source_info, args, parse_result, params)
-            .await
+        self.enter_nested_eval();
+        let res = self
+            .run_in_script_frame(call_type, &source_info, args, parse_result, params)
+            .await;
+        self.exit_nested_eval();
+        res
     }
 
     /// Runs a script's program in a new call frame for the script, as every way of running

@@ -77,6 +77,9 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
         profile_behavior: &ProfileLoadBehavior,
         rc_behavior: &RcLoadBehavior,
     ) -> Result<(), error::Error> {
+        if self.execution_guard().is_some() {
+            return Ok(());
+        }
         let mut params = self.default_exec_params();
         params.process_group_policy = interp::ProcessGroupPolicy::SameProcessGroup;
 

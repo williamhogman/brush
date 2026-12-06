@@ -21,6 +21,29 @@ pub struct ChildProcess {
     pid: Option<sys::process::ProcessId>,
     /// If available, the process group ID of the child.
     pgid: Option<sys::process::ProcessId>,
+    /// Optional ashen completion trace hook `(guard, trace_seq, start_time)`.
+    completion_hook: Option<(
+        std::sync::Arc<dyn crate::guard::ExecutionGuard>,
+        u64,
+        std::time::Instant,
+    )>,
+    /// Optional tracked process group `(guard, pgid)` untracked idempotently on
+    /// completion OR drop (so refcounted PGIDs never leak or drop early).
+    tracked_pgid: Option<(std::sync::Arc<dyn crate::guard::ExecutionGuard>, i32)>,
+}
+
+impl Drop for ChildProcess {
+    fn drop(&mut self) {
+        // Only untrack on drop if the child already completed (`completion_hook`
+        // consumed by `notify_completed`). If dropped mid-flight (e.g., cancelled
+        // by `tokio::time::timeout` or early pipeline abort), keep `pgid` tracked
+        // so `GatedSink::kill_active_children_with_grace` still signals it!
+        if self.completion_hook.is_none()
+            && let Some((guard, pgid)) = self.tracked_pgid.take()
+        {
+            guard.untrack_child_pgid(pgid);
+        }
+    }
 }
 
 impl ChildProcess {
@@ -37,6 +60,35 @@ impl ChildProcess {
             exec_future: std::sync::Mutex::new(Box::pin(future)),
             pid: None,
             pgid: None,
+            completion_hook: None,
+            tracked_pgid: None,
+        }
+    }
+
+    /// Attach an ashen execution-guard completion hook so exact per-command
+    /// `exit_code`, `duration_us`, and `pid` are recorded when the child finishes,
+    /// and any tracked child PGID is untracked idempotently on completion or drop.
+    #[must_use]
+    pub fn with_completion_hook(
+        mut self,
+        guard: std::sync::Arc<dyn crate::guard::ExecutionGuard>,
+        trace_seq: u64,
+    ) -> Self {
+        if let Some(pgid) = self.pgid {
+            self.tracked_pgid = Some((std::sync::Arc::clone(&guard), pgid));
+        }
+        self.completion_hook = Some((guard, trace_seq, std::time::Instant::now()));
+        self
+    }
+
+    fn notify_completed(&mut self, result: &ExecutionResult) {
+        if let Some((guard, trace_seq, started)) = self.completion_hook.take() {
+            let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let pid = self.pid.and_then(|p| u32::try_from(p).ok());
+            guard.record_exec_completed(trace_seq, u8::from(result.exit_code), duration_us, pid);
+        }
+        if let Some((guard, pgid)) = self.tracked_pgid.take() {
+            guard.untrack_child_pgid(pgid);
         }
     }
 
@@ -88,7 +140,9 @@ impl ChildProcess {
         loop {
             tokio::select! {
                 output = self.exec_future.get_mut().unwrap_or_else(PoisonError::into_inner) => {
-                    break Ok(ProcessWaitResult::Completed(output?))
+                    let exec_res = output?;
+                    self.notify_completed(&exec_res);
+                    break Ok(ProcessWaitResult::Completed(exec_res))
                 },
                 // Only this child's stop counts: another wait may be under way at the same time
                 // (e.g., a background job's), for a child of its own, and the terminal's stop
@@ -121,13 +175,19 @@ impl ChildProcess {
     }
 
     pub(crate) fn poll(&mut self) -> Option<Result<ExecutionResult, error::Error>> {
-        let checkable_future = self
-            .exec_future
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        checkable_future
-            .now_or_never()
-            .map(|result| result.map_err(Into::into))
+        let ready = {
+            let checkable_future = self
+                .exec_future
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner);
+            checkable_future
+                .now_or_never()
+                .map(|result| result.map_err(Into::into))
+        };
+        if let Some(Ok(ref exec_res)) = ready {
+            self.notify_completed(exec_res);
+        }
+        ready
     }
 }
 

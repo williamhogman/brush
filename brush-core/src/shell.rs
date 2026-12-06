@@ -161,6 +161,14 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
 
     /// History of commands executed in the shell.
     history: Option<crate::history::History>,
+
+    /// Optional ashen execution-time reference monitor hook.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    execution_guard: Option<Arc<dyn crate::guard::ExecutionGuard>>,
+
+    /// Current nesting depth inside `eval`/`source`/`trap`/`fc`.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    nested_eval_depth: u32,
 }
 
 impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
@@ -205,6 +213,8 @@ impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
             parser_impl: self.parser_impl,
             key_bindings: self.key_bindings.clone(),
             history: self.history.clone(),
+            execution_guard: self.execution_guard.clone(),
+            nested_eval_depth: self.nested_eval_depth,
             depth: self.depth + 1,
             command_number: self.command_number,
         }
@@ -624,6 +634,50 @@ impl<SE: extensions::ShellExtensions> ShellState for Shell<SE> {
     /// Returns the product display name for this shell.
     pub fn product_display_str(&self) -> Option<&str> {
         self.product_display_str.as_deref()
+    }
+}
+
+impl<SE: extensions::ShellExtensions> Shell<SE> {
+    /// Attaches an ashen execution guard and removes any reserved control FDs
+    /// from the shell's open file table.
+    pub fn set_execution_guard(&mut self, guard: Arc<dyn crate::guard::ExecutionGuard>) {
+        let reserved: Vec<ShellFd> = self
+            .open_files
+            .iter_fds()
+            .map(|(fd, _)| fd)
+            .filter(|fd| guard.is_reserved_fd(*fd))
+            .collect();
+        for fd in reserved {
+            self.open_files.remove_fd(fd);
+        }
+        self.execution_guard = Some(guard);
+    }
+
+    /// Returns the attached ashen execution guard, if any.
+    pub fn execution_guard(&self) -> Option<&Arc<dyn crate::guard::ExecutionGuard>> {
+        self.execution_guard.as_ref()
+    }
+
+    /// Returns true if the attached ashen guard has latched a `DenyAbort`.
+    pub fn is_policy_aborted(&self) -> bool {
+        self.execution_guard
+            .as_ref()
+            .is_some_and(|g| g.is_aborted())
+    }
+
+    /// Returns the current nested evaluation depth (`eval`/`source`/`trap`/`fc`).
+    pub fn nested_eval_depth(&self) -> u32 {
+        self.nested_eval_depth
+    }
+
+    /// Enters a nested evaluation frame (`eval`/`source`/`trap`/`fc`).
+    pub fn enter_nested_eval(&mut self) {
+        self.nested_eval_depth = self.nested_eval_depth.saturating_add(1);
+    }
+
+    /// Exits a nested evaluation frame.
+    pub fn exit_nested_eval(&mut self) {
+        self.nested_eval_depth = self.nested_eval_depth.saturating_sub(1);
     }
 }
 

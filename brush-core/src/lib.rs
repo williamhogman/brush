@@ -21,6 +21,7 @@ pub mod expansion;
 mod extendedtests;
 pub mod extensions;
 pub mod functions;
+pub mod guard;
 pub mod history;
 pub mod int_utils;
 pub mod interfaces;

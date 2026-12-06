@@ -15,6 +15,9 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     /// Invokes the `EXIT` trap handler, if any. If the handler exits the shell, returns
     /// the status it exits with, having made it the shell's last exit status.
     pub(crate) async fn run_exit_trap(&mut self) -> Result<Option<u8>, error::Error> {
+        if self.is_policy_aborted() {
+            return Ok(Some(125));
+        }
         if !self.traps.handles(TrapSignal::Exit) {
             return Ok(None);
         }
@@ -56,6 +59,11 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         signal: TrapSignal,
         params: &ExecutionParameters,
     ) -> Result<ExecutionResult, error::Error> {
+        if self.is_policy_aborted() {
+            let mut aborted = ExecutionResult::new(125);
+            aborted.next_control_flow = crate::results::ExecutionControlFlow::ExitShell;
+            return Ok(aborted);
+        }
         // Per-signal self-recursion guard: don't re-enter a trap that is
         // already being handled. Different traps *can* fire from each
         // other's handlers (e.g. ERR inside EXIT, EXIT inside ERR).
@@ -85,9 +93,13 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         params.process_group_policy = ProcessGroupPolicy::SameProcessGroup;
 
         // The guard leaves the handler, restoring `$?`, once this finishes -- or is cancelled.
-        self.enter_trap_handler(signal, Some(&handler))
+        self.enter_nested_eval();
+        let res = self
+            .enter_trap_handler(signal, Some(&handler))
             .run_string(&handler.command, &handler.source_info, &params)
-            .await
+            .await;
+        self.exit_nested_eval();
+        res
     }
 
     /// Returns whether the given trap signal is inherited in the current
